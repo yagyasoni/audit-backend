@@ -8,6 +8,22 @@ import {
 } from "../middleware/auth.js";
 import { getClientInfo } from "../services/metaCapi.service.js";
 import { sendGA4Event } from "../services/ga4mp.service.js";
+import {
+  DEFAULT_REFERRAL_MONTH_LIMIT,
+  REFERRAL_FREE_MONTHS,
+  adminGiveFreeMonths,
+  discountsForPlanChange,
+  ensureFreeMonthsCoupon,
+  forgetFreeMonthsCoupon,
+  freeMonthsOn,
+  freeMonthsTarget,
+  getOrCreateReferralCode,
+  insideFreeMonths,
+  isMissingCoupon,
+  isMissingReferralSchema,
+  referralUsage,
+  validateReferralCode,
+} from "../services/referral.service.js";
 
 const router = express.Router();
 
@@ -92,6 +108,38 @@ async function validateTrialCode(code, userId) {
 }
 
 // =========================================
+// WHICH KIND OF CODE IS THIS?
+// The pricing page has one "Have a code?" box. A pharmacy types either a
+// trial code (free days before the first payment) or another pharmacy's
+// referral code (first month free). One code per checkout.
+// Returns one of:
+//   { ok: true, type: "trial", code, trialDays }
+//   { ok: true, type: "referral", code, referrerUserId }
+//   { ok: false, reason }
+// =========================================
+
+async function resolveEnteredCode(code, userId) {
+  const trial = await validateTrialCode(code, userId);
+  if (trial.ok) return { ...trial, type: "trial" };
+
+  // A real trial code that cannot be used (expired, used up, ...) keeps its
+  // own reason. Only an unknown code is looked up as a referral code.
+  if (trial.reason !== "Invalid code") return trial;
+
+  let referral;
+  try {
+    referral = await validateReferralCode(code, userId);
+  } catch (error) {
+    // The referral tables are not there yet (migration not run): behave as
+    // before the feature existed.
+    if (isMissingReferralSchema(error)) return trial;
+    throw error;
+  }
+  if (referral.ok) return { ...referral, type: "referral" };
+  return { ok: false, reason: referral.found ? referral.reason : "Invalid code" };
+}
+
+// =========================================
 // IS A SAVED SUBSCRIPTION STILL ALIVE IN STRIPE?
 // "canceled" and "incomplete_expired" are final states: that subscription
 // can never bill again, so it does not count. A subscription Stripe no
@@ -135,8 +183,9 @@ async function customerHasLiveSubscription(customerId) {
 }
 
 // =========================================
-// VALIDATE TRIAL CODE (live check for the frontend)
-// Lets the pricing page show "✓ 14-day trial applied" before checkout.
+// VALIDATE A CODE (live check for the frontend)
+// Lets the pricing page show "✓ 14-day trial applied" or "✓ first month
+// free" before checkout. Takes a trial code or a referral code.
 // =========================================
 
 // The pharmacy routes below always act on the logged-in user (taken from the
@@ -148,12 +197,21 @@ router.post("/validate-trial-code", requireAuth, async (req, res) => {
     const { code } = req.body;
     if (!code) return res.status(400).json({ error: "Missing fields: code" });
 
-    const result = await validateTrialCode(code, userId);
+    const result = await resolveEnteredCode(code, userId);
 
     if (!result.ok) return res.json({ valid: false, reason: result.reason });
 
+    if (result.type === "referral")
+      return res.json({
+        valid: true,
+        type: "referral",
+        free_months: REFERRAL_FREE_MONTHS,
+        message: "Referral code applied. Your first month is free.",
+      });
+
     return res.json({
       valid: true,
+      type: "trial",
       trial_days: result.trialDays,
       message: `${result.trialDays}-day free trial will be applied.`,
     });
@@ -166,6 +224,7 @@ router.post("/validate-trial-code", requireAuth, async (req, res) => {
 // =========================================
 // CREATE CHECKOUT SESSION  (new subscriber)
 // Trial is GATED: granted only when a valid trialCode is supplied.
+// A valid referral code makes the first month free instead.
 // No code → billed from day one.
 // =========================================
 
@@ -206,10 +265,29 @@ router.post("/create-checkout-session", requireAuth, async (req, res) => {
     //     webhook counts it once the subscription is actually created, so
     //     abandoned checkouts never burn a redemption. ──────────────────────
 
+    // The code may arrive in either field: the pricing page sends its one
+    // code box as "trialCode". Trial code and referral code cannot be
+    // combined.
+    const enteredCodes = [
+      ...new Set(
+        [trialCode, referralCode]
+          .filter(Boolean)
+          .map((c) => String(c).trim().toUpperCase())
+          .filter(Boolean),
+      ),
+    ];
+    if (enteredCodes.length > 1)
+      return res
+        .status(400)
+        .json({ error: "Only one code can be used per checkout." });
+
     let trial = null;
-    if (trialCode) {
-      trial = await validateTrialCode(trialCode, userId);
-      if (!trial.ok) return res.status(400).json({ error: trial.reason });
+    let referral = null;
+    if (enteredCodes.length) {
+      const entered = await resolveEnteredCode(enteredCodes[0], userId);
+      if (!entered.ok) return res.status(400).json({ error: entered.reason });
+      if (entered.type === "referral") referral = entered;
+      else trial = entered;
     }
 
     // ─── Existing customer check ───────────────────────────────────────────
@@ -251,13 +329,8 @@ router.post("/create-checkout-session", requireAuth, async (req, res) => {
          stripe_customer_id = EXCLUDED.stripe_customer_id,
          referral_code      = EXCLUDED.referral_code,
          updated_at         = NOW()`,
-      [userId, customerId, referralCode],
+      [userId, customerId, referral?.code || null],
     );
-
-    // L8: TODO — referral credit: look up the referrer by referralCode and
-    // increment their referral_count in users table once checkout completes.
-    // Currently the code is stored in subscriptions.referral_code but the
-    // referrer never receives credit. Implement via webhook checkout.session.completed.
 
     // ─── Build subscription_data — trial ONLY when a valid code exists ─────
 
@@ -265,6 +338,21 @@ router.post("/create-checkout-session", requireAuth, async (req, res) => {
     if (trial?.ok) {
       subscription_data.trial_period_days = trial.trialDays;
       subscription_data.metadata.trialCode = trial.code;
+    }
+
+    // ─── Referral: the first month is free ─────────────────────────────────
+    // The code and the referrer travel on the Stripe subscription. The
+    // webhook saves the referral from there once the checkout is completed,
+    // so an abandoned checkout leaves nothing behind. The referrer's own
+    // free month comes later, on this pharmacy's first real payment.
+
+    let referralCouponId = null;
+    if (referral?.ok) {
+      referralCouponId = await ensureFreeMonthsCoupon(REFERRAL_FREE_MONTHS);
+      subscription_data.metadata.referralCode = referral.code;
+      subscription_data.metadata.referrerUserId = String(
+        referral.referrerUserId,
+      );
     }
 
     // ─── Meta CAPI context — read back by the webhook on completion ────────
@@ -282,17 +370,38 @@ router.post("/create-checkout-session", requireAuth, async (req, res) => {
     // {CHECKOUT_SESSION_ID} is filled in by Stripe — the frontend uses it as
     // the purchase transaction_id / Meta event_id.
 
-    const session = await stripe.checkout.sessions.create({
-      mode: "subscription",
-      customer: customerId,
-      allow_promotion_codes: true,
-      payment_method_collection: "always",
-      metadata,
-      subscription_data,
-      line_items: [{ price: priceId, quantity: 1 }],
-      success_url: `${SITE_URL}/Mainpage?payment=success&session_id={CHECKOUT_SESSION_ID}`,
-      cancel_url: `${SITE_URL}/cancel`,
-    });
+    // Stripe takes either its own promo-code box or a discount we attach,
+    // never both on one checkout. So a referral checkout carries the
+    // "first month free" coupon and shows no promo-code box.
+
+    const createSession = () =>
+      stripe.checkout.sessions.create({
+        mode: "subscription",
+        customer: customerId,
+        ...(referralCouponId
+          ? { discounts: [{ coupon: referralCouponId }] }
+          : { allow_promotion_codes: true }),
+        payment_method_collection: "always",
+        metadata,
+        subscription_data,
+        line_items: [{ price: priceId, quantity: 1 }],
+        success_url: `${SITE_URL}/Mainpage?payment=success&session_id={CHECKOUT_SESSION_ID}`,
+        // Leaving the payment page goes back to the app, where the plan
+        // screen is shown again. (There is no /cancel page.)
+        cancel_url: `${SITE_URL}/Mainpage`,
+      });
+
+    let session;
+    try {
+      session = await createSession();
+    } catch (error) {
+      // The "first month free" coupon was deleted in the Stripe dashboard a
+      // moment ago: make it again and try once more.
+      if (!referralCouponId || !isMissingCoupon(error)) throw error;
+      forgetFreeMonthsCoupon(referralCouponId);
+      referralCouponId = await ensureFreeMonthsCoupon(REFERRAL_FREE_MONTHS);
+      session = await createSession();
+    }
 
     // GA4 — begin_checkout fires when the Stripe session is successfully created.
     sendGA4Event({
@@ -303,11 +412,20 @@ router.post("/create-checkout-session", requireAuth, async (req, res) => {
         currency: "USD",
         value: plan === "base" ? 99 : plan === "professional" ? 249 : 399,
         items: [{ item_id: plan, item_name: plan }],
-        ...(trial?.ok ? { coupon: trial.code } : {}),
+        ...(trial?.ok
+          ? { coupon: trial.code }
+          : referral?.ok
+            ? { coupon: "REFERRAL" }
+            : {}),
       },
     });
 
-    return res.json({ url: session.url });
+    // code_type tells the pricing page which kind of code was used, so its
+    // own tracking does not call a referral checkout a "trial".
+    return res.json({
+      url: session.url,
+      code_type: trial?.ok ? "trial" : referral?.ok ? "referral" : null,
+    });
   } catch (error) {
     console.error("❌ Checkout error:", error);
     return res.status(500).json({ error: "Failed to create checkout session" });
@@ -354,7 +472,11 @@ router.post("/update-subscription-plans", requireAuth, async (req, res) => {
 
     const subscriptionId = row.stripe_subscription_id;
 
-    const subscription = await stripe.subscriptions.retrieve(subscriptionId);
+    // The discounts and the latest bill are read too: they tell whether
+    // the pharmacy is inside free months (see the upgrade below).
+    const subscription = await stripe.subscriptions.retrieve(subscriptionId, {
+      expand: ["discounts", "latest_invoice"],
+    });
 
     if (subscription.status === "canceled")
       return res.status(400).json({
@@ -385,9 +507,18 @@ router.post("/update-subscription-plans", requireAuth, async (req, res) => {
     // ─── UPGRADE — immediate, prorated ────────────────────────────────────
 
     if (isUpgrade) {
+      // Normally Stripe works out the part-month difference ("proration")
+      // and adds it to the next bill. Inside free months (from a referral or
+      // given by the admin) the plan is simply switched instead: Stripe's
+      // sums go wrong there. It gives money back for the month already paid
+      // and charges $0 for the new plan, so the pharmacy would end up with a
+      // credit it never paid for; and late in a free month it would charge
+      // the new plan in full for the days left. Checked in test mode.
+      const freeMonthsRunning = insideFreeMonths(subscription);
+
       await stripe.subscriptions.update(subscriptionId, {
         items: [{ id: currentItemId, price: newPriceId }],
-        proration_behavior: "create_prorations",
+        proration_behavior: freeMonthsRunning ? "none" : "create_prorations",
       });
 
       console.log(`✅ Upgraded user ${userId}: ${currentPlanKey} → ${plan}`);
@@ -410,6 +541,21 @@ router.post("/update-subscription-plans", requireAuth, async (req, res) => {
     const currentPriceId = currentItem.price.id;
     let schedule;
 
+    // Discounts already on the subscription (free months from a referral or
+    // from the admin, a promo code) must survive the plan change. A schedule
+    // sets the discounts of each phase itself, so they are named in the
+    // phases: all of them until the change, and after it only those that are
+    // still running then (Stripe refuses a phase that names a discount which
+    // has already run out when it starts). With no discount the request is
+    // the same as it always was.
+    const kept = discountsForPlanChange(subscription, periodEnd);
+    const keepUntilChange = kept.untilChange.length
+      ? { discounts: kept.untilChange }
+      : {};
+    const keepAfterChange = kept.afterChange.length
+      ? { discounts: kept.afterChange }
+      : {};
+
     if (subscription.schedule) {
       schedule = await stripe.subscriptionSchedules.update(
         subscription.schedule,
@@ -420,8 +566,13 @@ router.post("/update-subscription-plans", requireAuth, async (req, res) => {
               start_date: periodStart,
               end_date: periodEnd,
               trial_end: subscription.trial_end || undefined,
+              ...keepUntilChange,
             },
-            { items: [{ price: newPriceId }], start_date: periodEnd },
+            {
+              items: [{ price: newPriceId }],
+              start_date: periodEnd,
+              ...keepAfterChange,
+            },
           ],
           end_behavior: "release",
         },
@@ -431,17 +582,31 @@ router.post("/update-subscription-plans", requireAuth, async (req, res) => {
         from_subscription: subscriptionId,
       });
 
-      schedule = await stripe.subscriptionSchedules.update(schedule.id, {
-        phases: [
-          {
-            items: [{ price: currentPriceId }],
-            start_date: periodStart,
-            end_date: periodEnd,
-          },
-          { items: [{ price: newPriceId }], start_date: periodEnd },
-        ],
-        end_behavior: "release",
-      });
+      try {
+        schedule = await stripe.subscriptionSchedules.update(schedule.id, {
+          phases: [
+            {
+              items: [{ price: currentPriceId }],
+              start_date: periodStart,
+              end_date: periodEnd,
+              ...keepUntilChange,
+            },
+            {
+              items: [{ price: newPriceId }],
+              start_date: periodEnd,
+              ...keepAfterChange,
+            },
+          ],
+          end_behavior: "release",
+        });
+      } catch (error) {
+        // Stripe refused the plan change. Take the schedule that was just
+        // made off again, so nothing half-done stays on the subscription.
+        await stripe.subscriptionSchedules
+          .release(schedule.id)
+          .catch(() => {});
+        throw error;
+      }
     }
 
     await pool.query(
@@ -812,8 +977,12 @@ router.get("/stripe-subscription/:userId", requireAnyAuth, async (req, res) => {
 
     const subscription = await stripe.subscriptions.retrieve(
       dbSub.stripe_subscription_id,
-      { expand: ["items.data.price", "latest_invoice"] },
+      { expand: ["items.data.price", "latest_invoice", "discounts"] },
     );
+
+    // Free months (from a referral or given by the admin): how many coming
+    // bills are $0 and until when.
+    const freeMonths = freeMonthsOn(subscription);
 
     // Derive the plan from the LIVE Stripe price IDs so the label and the
     // amount (also from Stripe) always agree — no stale-DB mismatch.
@@ -874,6 +1043,10 @@ router.get("/stripe-subscription/:userId", requireAnyAuth, async (req, res) => {
         admin_override: dbSub.admin_override,
         pending_plan: dbSub.pending_plan || null,
         trial_code: dbSub.trial_code || null,
+        free_bills_left: freeMonths.freeBillsLeft,
+        free_until: freeMonths.freeUntil
+          ? new Date(freeMonths.freeUntil * 1000)
+          : null,
       },
     });
   } catch (error) {
@@ -881,6 +1054,319 @@ router.get("/stripe-subscription/:userId", requireAnyAuth, async (req, res) => {
     return res
       .status(500)
       .json({ error: "Failed to fetch Stripe subscription" });
+  }
+});
+
+// =========================================
+// REFERRALS AND FREE MONTHS
+//
+//   "Refer a pharmacy: you both get a month free."
+//
+// The rules and the Stripe work live in services/referral.service.js.
+// The routes below are the screens' way in:
+//   GET  /pay/referral/me                    pharmacy: my code and my referrals
+//   GET  /pay/admin/referrals                admin: every referral
+//   GET  /pay/admin/referrals/user/:userId   admin: one pharmacy
+//   POST /pay/admin/free-months              admin: give free months
+//   POST /pay/admin/referral-limit           admin: raise one pharmacy's limit
+//   POST /pay/admin/referrals/:id/cancel     admin: cancel a waiting referral
+// =========================================
+
+// Until the migration has been run the tables are missing. Answer with one
+// clear message instead of a bare "500".
+function referralFailure(res, error, fallback) {
+  if (isMissingReferralSchema(error)) {
+    console.warn(
+      "[referrals] Tables are missing. Run migration 20261204_referrals_free_months.sql.",
+    );
+    return res
+      .status(503)
+      .json({ error: "Referrals are not switched on yet. Please try again later." });
+  }
+  // 22P02 = the id that was sent is not a valid account id at all.
+  if (error?.code === "22P02")
+    return res.status(404).json({ error: "Pharmacy not found" });
+  console.error(`❌ ${fallback}:`, error);
+  return res.status(500).json({ error: fallback });
+}
+
+// The name shown for a pharmacy: its registered pharmacy name, or the
+// account holder's name when no registration is on file.
+const PHARMACY_NAME_SQL = (userAlias) => `COALESCE(NULLIF((
+    SELECT pd.pharmacy_name FROM pharmacy_details pd
+     WHERE pd.user_id = ${userAlias}.id
+     ORDER BY pd.created_at DESC LIMIT 1
+  ), ''), ${userAlias}.name)`;
+
+// ─── Pharmacy: my code, my link, my referrals ────────────────────────────
+
+router.get("/referral/me", requireAuth, async (req, res) => {
+  try {
+    const userId = req.user.userId;
+
+    const code = await getOrCreateReferralCode(userId);
+    if (!code) return res.status(404).json({ error: "Account not found" });
+
+    const usage = await referralUsage(userId);
+
+    const referrals = await pool.query(
+      `SELECT r.id, r.status, r.created_at, r.decided_at,
+              ${PHARMACY_NAME_SQL("u")} AS name
+         FROM referrals r
+         JOIN users u ON u.id = r.referred_user_id
+        WHERE r.referrer_user_id = $1
+        ORDER BY r.created_at DESC`,
+      [userId],
+    );
+
+    // Free months that are earned but not on a subscription yet.
+    const waiting = await pool.query(
+      `SELECT COALESCE(SUM(months), 0)::int AS months
+         FROM free_month_grants
+        WHERE user_id = $1 AND status = 'pending'`,
+      [userId],
+    );
+
+    // Why they are waiting, so the screen can say when they will be added:
+    //   no_subscription       no paid plan running
+    //   not_paid              the last payment has not gone through
+    //   cancelling            the plan is set to stop at the end of the period
+    //   plan_change_scheduled a planned plan change has to happen first
+    let waitingReason = null;
+    if (waiting.rows[0].months > 0) {
+      try {
+        const target = await freeMonthsTarget(userId);
+        waitingReason = target.ok ? null : target.reason;
+      } catch (error) {
+        console.warn(
+          "[referrals] Could not read why free months are waiting:",
+          error?.message,
+        );
+      }
+    }
+
+    return res.json({
+      code,
+      share_url: `${SITE_URL}/auth?mode=signup&ref=${encodeURIComponent(code)}`,
+      free_months_per_referral: REFERRAL_FREE_MONTHS,
+      limit: usage.limit,
+      used: usage.used,
+      left: usage.left,
+      waiting_free_months: waiting.rows[0].months,
+      waiting_reason: waitingReason,
+      referrals: referrals.rows,
+    });
+  } catch (error) {
+    return referralFailure(res, error, "Failed to load your referrals");
+  }
+});
+
+// ─── Admin: every referral, newest first ─────────────────────────────────
+
+router.get("/admin/referrals", requireAdmin, async (req, res) => {
+  try {
+    const referrals = await pool.query(
+      `SELECT r.id, r.code, r.status, r.status_reason, r.created_at, r.decided_at,
+              r.referrer_user_id, ${PHARMACY_NAME_SQL("a")} AS referrer_name,
+              a.email AS referrer_email,
+              r.referred_user_id, ${PHARMACY_NAME_SQL("b")} AS referred_name,
+              b.email AS referred_email
+         FROM referrals r
+         JOIN users a ON a.id = r.referrer_user_id
+         JOIN users b ON b.id = r.referred_user_id
+        ORDER BY r.created_at DESC
+        LIMIT 500`,
+    );
+
+    const grants = await pool.query(
+      `SELECT g.id, g.user_id, ${PHARMACY_NAME_SQL("u")} AS name, u.email,
+              g.months, g.reason, g.note, g.status, g.created_at, g.applied_at
+         FROM free_month_grants g
+         JOIN users u ON u.id = g.user_id
+        ORDER BY g.created_at DESC
+        LIMIT 500`,
+    );
+
+    return res.json({
+      default_limit: DEFAULT_REFERRAL_MONTH_LIMIT,
+      referrals: referrals.rows,
+      grants: grants.rows,
+    });
+  } catch (error) {
+    return referralFailure(res, error, "Failed to load referrals");
+  }
+});
+
+// ─── Admin: one pharmacy (for the detail panel) ──────────────────────────
+
+router.get("/admin/referrals/user/:userId", requireAdmin, async (req, res) => {
+  try {
+    const { userId } = req.params;
+
+    const account = await pool.query(
+      `SELECT referral_code FROM users WHERE id = $1`,
+      [userId],
+    );
+    if (!account.rows.length)
+      return res.status(404).json({ error: "Pharmacy not found" });
+
+    const usage = await referralUsage(userId);
+
+    const made = await pool.query(
+      `SELECT r.id, r.status, r.status_reason, r.created_at, r.decided_at,
+              ${PHARMACY_NAME_SQL("u")} AS name, u.email
+         FROM referrals r
+         JOIN users u ON u.id = r.referred_user_id
+        WHERE r.referrer_user_id = $1
+        ORDER BY r.created_at DESC`,
+      [userId],
+    );
+
+    const referredBy = await pool.query(
+      `SELECT r.id, r.status, r.created_at,
+              ${PHARMACY_NAME_SQL("u")} AS name, u.email
+         FROM referrals r
+         JOIN users u ON u.id = r.referrer_user_id
+        WHERE r.referred_user_id = $1`,
+      [userId],
+    );
+
+    const grants = await pool.query(
+      `SELECT id, months, reason, note, status, created_at, applied_at
+         FROM free_month_grants
+        WHERE user_id = $1
+        ORDER BY created_at DESC`,
+      [userId],
+    );
+
+    // What is on the Stripe subscription right now, and whether free
+    // months can be added (the screen shows the reason when they cannot).
+    const target = await freeMonthsTarget(userId);
+    const free = target.subscription ? freeMonthsOn(target.subscription) : null;
+    const freeNow = {
+      can_give: target.ok,
+      reason: target.ok ? null : target.message,
+      free_bills_left: free?.freeBillsLeft || 0,
+      free_until: free?.freeUntil ? new Date(free.freeUntil * 1000) : null,
+    };
+
+    return res.json({
+      code: account.rows[0].referral_code,
+      default_limit: DEFAULT_REFERRAL_MONTH_LIMIT,
+      limit: usage.limit,
+      custom_limit: usage.custom_limit,
+      used: usage.used,
+      left: usage.left,
+      referrals: made.rows,
+      referred_by: referredBy.rows[0] || null,
+      grants: grants.rows,
+      free_now: freeNow,
+    });
+  } catch (error) {
+    return referralFailure(res, error, "Failed to load this pharmacy's referrals");
+  }
+});
+
+// ─── Admin: give free months ─────────────────────────────────────────────
+// The month already paid for carries on. The next N bills are $0, then
+// normal billing goes on. Free months that are already waiting are kept
+// and the new ones are added on top.
+
+router.post("/admin/free-months", requireAdmin, async (req, res) => {
+  try {
+    const { userId, note } = req.body || {};
+    const months = Number(req.body?.months);
+
+    if (!userId) return res.status(400).json({ error: "Missing field: userId" });
+    if (!Number.isInteger(months) || months < 1 || months > 12)
+      return res
+        .status(400)
+        .json({ error: "Months must be a whole number from 1 to 12." });
+
+    const cleanNote =
+      typeof note === "string" && note.trim() ? note.trim().slice(0, 300) : null;
+
+    const result = await adminGiveFreeMonths({
+      userId,
+      months,
+      note: cleanNote,
+      adminId: req.admin?.userId,
+    });
+    if (!result.ok) return res.status(400).json({ error: result.message });
+
+    return res.json({
+      success: true,
+      free_bills_left: result.total,
+      message:
+        result.total === 1
+          ? "Done. This pharmacy's next bill is $0."
+          : `Done. This pharmacy's next ${result.total} bills are $0.`,
+    });
+  } catch (error) {
+    return referralFailure(res, error, "Failed to give free months");
+  }
+});
+
+// ─── Admin: one pharmacy's referral limit ────────────────────────────────
+// limit = a number  → this pharmacy may earn that many free months from
+//                     referrals in 12 months
+// limit = null      → back to the normal limit
+
+router.post("/admin/referral-limit", requireAdmin, async (req, res) => {
+  try {
+    const { userId } = req.body || {};
+    const raw = req.body?.limit;
+
+    if (!userId) return res.status(400).json({ error: "Missing field: userId" });
+
+    let limit = null;
+    if (raw !== null && raw !== undefined && raw !== "") {
+      limit = Number(raw);
+      if (!Number.isInteger(limit) || limit < 0 || limit > 120)
+        return res
+          .status(400)
+          .json({ error: "The limit must be a whole number from 0 to 120." });
+    }
+
+    const updated = await pool.query(
+      `UPDATE users SET referral_month_limit = $2 WHERE id = $1 RETURNING id`,
+      [userId, limit],
+    );
+    if (!updated.rows.length)
+      return res.status(404).json({ error: "Pharmacy not found" });
+
+    const usage = await referralUsage(userId);
+    return res.json({ success: true, ...usage });
+  } catch (error) {
+    return referralFailure(res, error, "Failed to save the referral limit");
+  }
+});
+
+// ─── Admin: cancel a referral that has not paid out yet ──────────────────
+
+router.post("/admin/referrals/:id/cancel", requireAdmin, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id))
+      return res.status(400).json({ error: "Invalid referral" });
+
+    const updated = await pool.query(
+      `UPDATE referrals
+          SET status = 'cancelled', status_reason = 'cancelled_by_admin',
+              decided_at = NOW()
+        WHERE id = $1 AND status = 'waiting'
+        RETURNING id`,
+      [id],
+    );
+    if (!updated.rows.length)
+      return res.status(400).json({
+        error:
+          "Only a referral that is still waiting for its first payment can be cancelled.",
+      });
+
+    return res.json({ success: true });
+  } catch (error) {
+    return referralFailure(res, error, "Failed to cancel the referral");
   }
 });
 

@@ -4,6 +4,14 @@ import express from "express";
 import Stripe from "stripe";
 import { pool } from "./db.js";
 import { sendMetaEvent } from "../services/metaCapi.service.js";
+import {
+  applyPendingGrants,
+  cancelWaitingReferral,
+  handleReferredPayment,
+  isMissingReferralSchema,
+  mustBeSentAgain,
+  recordReferral,
+} from "../services/referral.service.js";
 
 const router = express.Router();
 
@@ -135,6 +143,10 @@ router.post(
               currency: (session.currency || "usd").toUpperCase(),
             });
           }
+
+          // Referrals and free months. Last, so that nothing here can get
+          // in the way of the access update above.
+          await runReferralSteps(event, subscription);
           break;
         }
 
@@ -348,6 +360,79 @@ async function revokeSubscription(stripeSubscriptionId) {
   );
 
   console.log(`🚫 Subscription canceled — sub: ${stripeSubscriptionId}`);
+
+  // A pharmacy that joined with a referral code and left before its first
+  // real payment: the referrer earns nothing for it.
+  try {
+    await cancelWaitingReferral(stripeSubscriptionId);
+  } catch (error) {
+    if (!isMissingReferralSchema(error))
+      console.error("❌ cancelWaitingReferral error:", error);
+  }
+}
+
+// =========================================
+// REFERRALS AND FREE MONTHS (services/referral.service.js)
+// Runs after the subscription has been saved:
+//   1. a new subscriber who used a referral code → remember who referred them
+//   2. a referred pharmacy paid a real bill      → 1 free month for the referrer
+//   3. this pharmacy has free months waiting     → put them on its subscription
+// All three do nothing when there is nothing to do, and are safe to repeat.
+//
+// A failure here never undoes the access update. Two kinds of failure are
+// passed on, so that Stripe sends the event again in a few minutes:
+//   - a short outage on Stripe's side
+//   - any failure while a real payment (a bill above $0) is being checked
+//     for a referral reward. That reward is decided on this one event; no
+//     later event makes up for it.
+// Anything else is logged and left: the free month stays "pending" and is
+// picked up again by the next event for that subscription.
+// =========================================
+
+const TRANSIENT_STRIPE_ERRORS = [
+  "StripeConnectionError",
+  "StripeAPIError",
+  "StripeRateLimitError",
+];
+
+let warnedMissingReferralTables = false;
+
+async function runReferralSteps(event, subscription) {
+  const realPayment =
+    event.type === "invoice.paid" &&
+    Number(event.data.object?.amount_paid) > 0;
+  // True until the referral has been saved. On a real payment the reward
+  // cannot be decided without it.
+  let savingReferral = true;
+
+  try {
+    await recordReferral(subscription);
+    savingReferral = false;
+
+    if (event.type === "invoice.paid")
+      await handleReferredPayment(subscription, event.data.object);
+
+    const userId =
+      subscription.metadata?.userId ||
+      subscription.metadata?.userid ||
+      subscription.metadata?.user_id;
+    await applyPendingGrants(userId);
+  } catch (error) {
+    if (isMissingReferralSchema(error)) {
+      if (!warnedMissingReferralTables) {
+        warnedMissingReferralTables = true;
+        console.warn(
+          "[webhook] Referral tables are missing. Payments work as before, " +
+            "but referrals are not recorded. Run migration " +
+            "20261204_referrals_free_months.sql.",
+        );
+      }
+      return;
+    }
+    if (TRANSIENT_STRIPE_ERRORS.includes(error?.type)) throw error;
+    if (mustBeSentAgain(error) || (realPayment && savingReferral)) throw error;
+    console.error("❌ Referral step error (payment itself was handled):", error);
+  }
 }
 
 // =========================================

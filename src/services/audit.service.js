@@ -1369,45 +1369,39 @@ export const searchDrugNames = async (query, limit = 10) => {
 export const getDrugLookupGlobal = async (ingredient, filters = {}) => {
   const { bin, pcn, grp, ndc } = filters;
 
-  // Normalize an NDC to 10 digits (strip non-digits, left-pad to 11, take last 10)
-  const NDC_NORM = (col) =>
-    `RIGHT(LPAD(REGEXP_REPLACE(${col}, '[^0-9]', '', 'g'), 11, '0'), 10)`;
-
-  const NDC_NAME_CTE = `
-    WITH ndc_name AS (
-      SELECT
-        ${NDC_NORM("inventory_rows.ndc")} AS ndc_norm,
-        COALESCE(MAX(ns.drug_name), MAX(inventory_rows.drug_name)) AS raw_name,
-        MAX(ns.ndc) AS ns_ndc
-      FROM inventory_rows
-      LEFT JOIN ndc_sheet ns
-        ON ${NDC_NORM("ns.ndc")} = ${NDC_NORM("inventory_rows.ndc")}
-      WHERE inventory_rows.ndc IS NOT NULL
-        AND TRIM(inventory_rows.ndc) <> ''
-        AND ${BILLED_ONLY("inventory_rows.status")}
-      GROUP BY ${NDC_NORM("inventory_rows.ndc")}
-    )
-  `;
+  // An NDC as 11 digits (strip non-digits, left-pad to 11). This is the exact
+  // formula of the index idx_inventory_rows_ndc_norm, so it can be looked up
+  // without reading the whole table.
+  const NDC_11 = (col) =>
+    `LPAD(REGEXP_REPLACE(${col}, '[^0-9]', '', 'g'), 11, '0')`;
+  // The NDC we group by: the last 10 of those 11 digits.
+  const NDC_NORM = (col) => `RIGHT(${NDC_11(col)}, 10)`;
 
   const CLEAN_DRUG = `TRIM(REGEXP_REPLACE(nn.raw_name, '\\s*\\(\\d{5}-\\d{4}-\\d{2}\\)\\s*$', ''))`;
 
-  // Build WHERE clause dynamically
-  const conditions = [];
+  // nameConditions pick the NDCs (by NDC or by name); rowConditions pick the
+  // claim rows of those NDCs.
+  const nameConditions = [];
+  const rowConditions = [];
   const params = [];
   let pIdx = 1;
+  let invNdcFilter = "";
 
   // ── Primary filter: NDC OR ingredient ──
   if (ndc && String(ndc).trim()) {
     const digits = String(ndc).replace(/\D/g, "");
-    conditions.push(
-      `${NDC_NORM("inventory_rows.ndc")} = RIGHT(LPAD($${pIdx}, 11, '0'), 10)`,
-    );
+    const target = `RIGHT(LPAD($${pIdx}, 11, '0'), 10)`;
+    nameConditions.push(`nn.ndc_norm = ${target}`);
+    // Only this NDC's claim rows are needed to find its name. The 10 keys
+    // are the 10 possible first digits in front of the 10-digit NDC.
+    invNdcFilter = `AND ${NDC_11("ndc")} = ANY (ARRAY(
+          SELECT d::text || ${target} FROM generate_series(0, 9) AS d))`;
     params.push(digits);
     pIdx++;
   } else if (ingredient && String(ingredient).trim()) {
     const ingTokens = String(ingredient).trim().split(/\s+/).filter(Boolean);
     for (const tok of ingTokens) {
-      conditions.push(`nn.raw_name ILIKE $${pIdx}`);
+      nameConditions.push(`nn.raw_name ILIKE $${pIdx}`);
       params.push(`%${tok}%`);
       pIdx++;
     }
@@ -1422,42 +1416,83 @@ export const getDrugLookupGlobal = async (ingredient, filters = {}) => {
 
   // Exclude corrupted rows where an entire CSV blob was imported into a single
   // drug_name cell (real drug names are short). Keeps junk out of results.
-  conditions.push(`LENGTH(nn.raw_name) <= 140`);
+  nameConditions.push(`LENGTH(nn.raw_name) <= 140`);
 
   // Billed claims only (see BILLED_ONLY above).
-  conditions.push(BILLED_ONLY("inventory_rows.status"));
+  rowConditions.push(BILLED_ONLY("inventory_rows.status"));
 
   // ── Optional BIN/PCN/GRP filters ──
   if (bin && String(bin).trim()) {
-    conditions.push(
+    rowConditions.push(
       `LTRIM(UPPER(TRIM(COALESCE(primary_bin,''))),'0') = LTRIM(UPPER(TRIM($${pIdx})),'0')`,
     );
     params.push(String(bin).trim());
     pIdx++;
   }
   if (pcn && String(pcn).trim()) {
-    conditions.push(
+    rowConditions.push(
       `UPPER(TRIM(COALESCE(primary_pcn,''))) = UPPER(TRIM($${pIdx}))`,
     );
     params.push(String(pcn).trim());
     pIdx++;
   }
   if (grp && String(grp).trim()) {
-    conditions.push(
+    rowConditions.push(
       `UPPER(COALESCE(NULLIF(TRIM(primary_group), ''), 'NO_GROUP')) = UPPER(TRIM($${pIdx}))`,
     );
     params.push(String(grp).trim());
     pIdx++;
   }
 
-  const whereClause = conditions.join(" AND ");
-
-  // Parent rows — grouped by canonical drug name
-  const drugsRes = await pool.query(
+  // One query, three steps:
+  //   1. sheet / inv: the name of every NDC. The name from ndc_sheet wins;
+  //      an NDC that is not in the sheet takes its name from its claim rows.
+  //   2. matched: keep only the NDCs the search asks for.
+  //   3. Fetch the claim rows of those NDCs through the index and total them
+  //      twice in one pass (GROUPING SETS): once per drug name (parent rows)
+  //      and once per NDC (child rows, an NDC never appears twice).
+  // It used to be two queries that each read the whole claims table several
+  // times; a common drug took about a minute.
+  const result = await pool.query(
     `
-    ${NDC_NAME_CTE}
+    WITH sheet AS (
+      SELECT
+        ${NDC_NORM("ndc")} AS ndc_norm,
+        MAX(drug_name)     AS sheet_name,
+        MAX(ndc)           AS ns_ndc
+      FROM ndc_sheet
+      GROUP BY 1
+    ),
+    inv AS (
+      SELECT
+        ${NDC_NORM("ndc")} AS ndc_norm,
+        MAX(drug_name)     AS inv_name
+      FROM inventory_rows
+      WHERE ndc IS NOT NULL
+        AND TRIM(ndc) <> ''
+        AND ${BILLED_ONLY("status")}
+        ${invNdcFilter}
+      GROUP BY 1
+    ),
+    matched AS MATERIALIZED (
+      SELECT nn.ndc_norm, nn.raw_name, nn.ns_ndc
+      FROM (
+        SELECT
+          inv.ndc_norm,
+          COALESCE(sheet.sheet_name, inv.inv_name) AS raw_name,
+          sheet.ns_ndc
+        FROM inv
+        LEFT JOIN sheet ON sheet.ndc_norm = inv.ndc_norm
+      ) nn
+      WHERE ${nameConditions.join(" AND ")}
+    )
     SELECT
-      ${CLEAN_DRUG}                                              AS drug_name,
+      GROUPING(nn.ndc_norm) = 0                                  AS is_ndc_row,
+      MAX(${CLEAN_DRUG})                                         AS drug_name,
+      COALESCE(
+        MAX(nn.ns_ndc),
+        LPAD(REGEXP_REPLACE(MAX(inventory_rows.ndc), '[^0-9]', '', 'g'), 11, '0')
+      )                                                          AS ndc,
       MAX(brand)                                                 AS brand,
       COUNT(DISTINCT (a.user_id,rx_number,date_filled))          AS rx_count,
       SUM(quantity)::numeric / NULLIF(COUNT(*), 0)               AS avg_qty_per_rx,
@@ -1465,52 +1500,40 @@ export const getDrugLookupGlobal = async (ingredient, filters = {}) => {
         / NULLIF(COUNT(*), 0)                                    AS avg_ins_paid_per_rx,
       SUM(COALESCE(primary_paid,0) + COALESCE(secondary_paid,0))
         / NULLIF(SUM(quantity), 0)                               AS avg_ins_paid_per_unit
-    FROM inventory_rows
-    INNER JOIN audits a ON a.id = inventory_rows.audit_id
-    INNER JOIN ndc_name nn ON nn.ndc_norm = ${NDC_NORM("inventory_rows.ndc")}
-    WHERE ${whereClause}
-    GROUP BY ${CLEAN_DRUG}
-    ORDER BY rx_count DESC
+    FROM matched nn
+    CROSS JOIN generate_series(0, 9) AS lead_digit
+    INNER JOIN inventory_rows
+      ON ${NDC_11("inventory_rows.ndc")} = lead_digit::text || nn.ndc_norm
+    -- The report's owner, looked up per row. OFFSET 0 keeps the database from
+    -- comparing every claim row with every report instead.
+    INNER JOIN LATERAL (
+      SELECT user_id FROM audits WHERE audits.id = inventory_rows.audit_id OFFSET 0
+    ) a ON true
+    WHERE ${rowConditions.join(" AND ")}
+    GROUP BY GROUPING SETS ((${CLEAN_DRUG}), (nn.ndc_norm))
+    ORDER BY is_ndc_row, rx_count DESC, drug_name, ndc
     `,
     params,
   );
 
-  // Child rows — one per normalized NDC. NDC never appears twice.
-  const ndcRes = await pool.query(
-    `
-    ${NDC_NAME_CTE}
-    SELECT
-      MAX(${CLEAN_DRUG})                                              AS drug_name,
-      COALESCE(
-        MAX(nn.ns_ndc),
-        LPAD(REGEXP_REPLACE(MAX(inventory_rows.ndc), '[^0-9]', '', 'g'), 11, '0')
-      )                                                               AS ndc,
-      MAX(brand)                                                      AS brand,
-      COUNT(DISTINCT (a.user_id,rx_number,date_filled))               AS rx_count,
-      SUM(quantity)::numeric / NULLIF(COUNT(*), 0)                    AS avg_qty_per_rx,
-      SUM(COALESCE(primary_paid,0) + COALESCE(secondary_paid,0))
-        / NULLIF(COUNT(*), 0)                                         AS avg_ins_paid_per_rx,
-      SUM(COALESCE(primary_paid,0) + COALESCE(secondary_paid,0))
-        / NULLIF(SUM(quantity), 0)                                    AS avg_ins_paid_per_unit
-    FROM inventory_rows
-    INNER JOIN audits a ON a.id = inventory_rows.audit_id
-    INNER JOIN ndc_name nn ON nn.ndc_norm = ${NDC_NORM("inventory_rows.ndc")}
-    WHERE ${whereClause}
-    GROUP BY ${NDC_NORM("inventory_rows.ndc")}
-    ORDER BY drug_name, rx_count DESC
-    `,
-    params,
-  );
-
+  // Parent rows come first (most prescriptions first), then the NDC rows
+  // (also most prescriptions first, so each parent's list is in that order).
   const byDrug = new Map();
-  for (const d of drugsRes.rows) byDrug.set(d.drug_name, { ...d, ndcs: [] });
-  for (const n of ndcRes.rows) {
-    if (byDrug.has(n.drug_name)) byDrug.get(n.drug_name).ndcs.push(n);
+  for (const { is_ndc_row, ndc: rowNdc, ...row } of result.rows) {
+    if (is_ndc_row) {
+      if (byDrug.has(row.drug_name)) {
+        const { drug_name, ...rest } = row;
+        byDrug.get(drug_name).ndcs.push({ drug_name, ndc: rowNdc, ...rest });
+      }
+    } else {
+      byDrug.set(row.drug_name, { ...row, ndcs: [] });
+    }
   }
+  const drugs = Array.from(byDrug.values());
 
   // For the title on the results page, prefer the actual drug name when in NDC mode
   const displayHeader = ndc
-    ? drugsRes.rows[0]?.drug_name || String(ndc)
+    ? drugs[0]?.drug_name || String(ndc)
     : String(ingredient || "").toUpperCase();
 
   return {
@@ -1521,7 +1544,7 @@ export const getDrugLookupGlobal = async (ingredient, filters = {}) => {
       grp: grp || null,
       ndc: ndc || null,
     },
-    drugs: Array.from(byDrug.values()),
+    drugs,
   };
 };
 
