@@ -800,7 +800,53 @@ router.post("/update-subscription", requireAuth, async (req, res) => {
 // Comp a client without making them pay. Booleans are coerced so partial
 // grants never hit the NOT NULL columns, and subscription_type is set so the
 // UI shows a real plan label instead of null.
+//
+// A pharmacy that is paying keeps what it pays for. The admin can give it
+// more than its plan, and can take that extra away again, but the access of
+// the paid plan itself is never switched off here: "remove access" brings a
+// paying pharmacy back to its own plan, not to nothing.
 // =========================================
+
+const ACCESS_BY_PLAN = {
+  base: { inventoryReports: true },
+  professional: { inventoryReports: true, inventoryView: true },
+  full_access: {
+    inventoryReports: true,
+    inventoryView: true,
+    drugLookup: true,
+    leads: true,
+    fullAccess: true,
+  },
+};
+
+// The plan this pharmacy is paying for right now ("base", "professional",
+// "full_access"), or null when it has no paid subscription running.
+// Stripe is asked, because the status saved in our database is also set by
+// the admin grant itself.
+async function paidPlanOf(userId) {
+  const { rows } = await pool.query(
+    `SELECT stripe_subscription_id FROM subscriptions WHERE user_id = $1`,
+    [userId],
+  );
+  const subscriptionId = rows[0]?.stripe_subscription_id;
+  if (!subscriptionId) return null;
+
+  let subscription;
+  try {
+    subscription = await stripe.subscriptions.retrieve(subscriptionId);
+  } catch (error) {
+    // The subscription no longer exists in Stripe: nothing is paid for.
+    if (error?.code === "resource_missing") return null;
+    throw error;
+  }
+  if (!["active", "trialing"].includes(subscription.status)) return null;
+
+  return (
+    subscription.items.data
+      .map((item) => PLAN_BY_PRICE_ID[item.price?.id])
+      .find(Boolean) || null
+  );
+}
 
 router.post("/admin/grant-access", requireAdmin, async (req, res) => {
   try {
@@ -813,11 +859,13 @@ router.post("/admin/grant-access", requireAdmin, async (req, res) => {
       full_access,
     } = req.body;
 
+    if (!userId) return res.status(400).json({ error: "Missing field: userId" });
+
     let inventoryReports = Boolean(inventory_reports_access);
     let inventoryView = Boolean(inventory_view_access);
     let drugLookup = Boolean(drug_lookup_access);
     let leads = Boolean(leads_access);
-    const fullAccess = Boolean(full_access);
+    let fullAccess = Boolean(full_access);
 
     if (fullAccess) {
       inventoryReports = true;
@@ -826,14 +874,40 @@ router.post("/admin/grant-access", requireAdmin, async (req, res) => {
       leads = true;
     }
 
-    // Clean plan label so the UI shows a real plan instead of null
-    const subscriptionType = fullAccess
-      ? "full_access"
-      : inventoryView
-        ? "professional"
-        : inventoryReports
-          ? "base"
-          : "none";
+    // What the pharmacy pays for stays on, whatever was sent.
+    const paidPlan = await paidPlanOf(userId);
+    const paid = ACCESS_BY_PLAN[paidPlan] || {};
+    const extraGiven =
+      (inventoryReports && !paid.inventoryReports) ||
+      (inventoryView && !paid.inventoryView) ||
+      (drugLookup && !paid.drugLookup) ||
+      (leads && !paid.leads) ||
+      (fullAccess && !paid.fullAccess);
+
+    inventoryReports = inventoryReports || !!paid.inventoryReports;
+    inventoryView = inventoryView || !!paid.inventoryView;
+    drugLookup = drugLookup || !!paid.drugLookup;
+    leads = leads || !!paid.leads;
+    fullAccess = fullAccess || !!paid.fullAccess;
+
+    // The "admin granted" mark: as before for a pharmacy that is not paying.
+    // For a paying pharmacy it is on only while the admin gives something
+    // its plan does not (the same rule the Stripe webhook applies).
+    const adminOverride = paidPlan ? extraGiven : true;
+
+    // Clean plan label so the UI shows a real plan instead of null. For a
+    // paying pharmacy the label stays the plan it pays for (the Stripe
+    // webhook writes the same on every event); what the admin gave on top
+    // is read from the access switches.
+    const subscriptionType =
+      paidPlan ||
+      (fullAccess
+        ? "full_access"
+        : inventoryView
+          ? "professional"
+          : inventoryReports
+            ? "base"
+            : "none");
 
     await pool.query(
       `INSERT INTO subscriptions (
@@ -841,9 +915,9 @@ router.post("/admin/grant-access", requireAdmin, async (req, res) => {
          inventory_reports_access, inventory_view_access,
          drug_lookup_access, leads_access, full_access, updated_at
        )
-       VALUES ($1, 'active', true, $2, $3, $4, $5, $6, $7, NOW())
+       VALUES ($1, 'active', $8, $2, $3, $4, $5, $6, $7, NOW())
        ON CONFLICT (user_id) DO UPDATE SET
-         status='active', admin_override=true,
+         status='active', admin_override=EXCLUDED.admin_override,
          subscription_type=EXCLUDED.subscription_type,
          inventory_reports_access=EXCLUDED.inventory_reports_access,
          inventory_view_access=EXCLUDED.inventory_view_access,
@@ -859,10 +933,25 @@ router.post("/admin/grant-access", requireAdmin, async (req, res) => {
         drugLookup,
         leads,
         fullAccess,
+        adminOverride,
       ],
     );
 
-    return res.json({ success: true });
+    // What was really saved, so the admin screen can show it (for a paying
+    // pharmacy this can be more than what was sent).
+    return res.json({
+      success: true,
+      paid_plan: paidPlan,
+      admin_override: adminOverride,
+      subscription_type: subscriptionType,
+      access: {
+        inventory_reports_access: inventoryReports,
+        inventory_view_access: inventoryView,
+        drug_lookup_access: drugLookup,
+        leads_access: leads,
+        full_access: fullAccess,
+      },
+    });
   } catch (err) {
     console.error(err);
     return res.status(500).json({ error: "Failed to grant access" });
@@ -895,6 +984,27 @@ router.get("/subscription/:userId", requireAnyAuth, async (req, res) => {
 // =========================================
 // GET LIVE STRIPE SUBSCRIPTION DETAILS
 // =========================================
+
+// The access a row's switches add up to, as a plan name.
+const planOfAccess = (row) =>
+  row.full_access
+    ? "full_access"
+    : row.inventory_view_access
+      ? "professional"
+      : row.inventory_reports_access
+        ? "base"
+        : "none";
+
+// What the admin has given this pharmacy, for the screens:
+// the plan it adds up to and the single switches.
+const adminAccessOf = (row) => ({
+  plan: planOfAccess(row),
+  inventory_reports_access: !!row.inventory_reports_access,
+  inventory_view_access: !!row.inventory_view_access,
+  drug_lookup_access: !!row.drug_lookup_access,
+  leads_access: !!row.leads_access,
+  full_access: !!row.full_access,
+});
 
 router.get("/stripe-subscription/:userId", requireAnyAuth, async (req, res) => {
   try {
@@ -954,6 +1064,8 @@ router.get("/stripe-subscription/:userId", requireAnyAuth, async (req, res) => {
           pending_plan: null,
           subscription_type: dbSub.subscription_type,
           admin_override: true,
+          admin_access: adminAccessOf(dbSub),
+          paid_plan: null,
         },
       });
     }
@@ -992,6 +1104,16 @@ router.get("/stripe-subscription/:userId", requireAnyAuth, async (req, res) => {
         .find(Boolean) || null;
 
     const active_plans = livePlanKey ? [livePlanKey] : [];
+
+    // Admin-granted access on top of a paid plan. It is shown only while it
+    // really gives more than the plan the pharmacy pays for; a mark left
+    // over from an earlier grant is not shown.
+    const paidPlanKey = ["active", "trialing"].includes(subscription.status)
+      ? livePlanKey
+      : null;
+    const adminGranted =
+      !!dbSub.admin_override &&
+      (PLAN_TIER[planOfAccess(dbSub)] || 0) > (PLAN_TIER[paidPlanKey] || 0);
 
     const labels = {
       base: "Base — Inventory Reports ($99/mo)",
@@ -1040,7 +1162,9 @@ router.get("/stripe-subscription/:userId", requireAnyAuth, async (req, res) => {
         currency,
         subscription_type: dbSub.subscription_type,
         grace_period_end: dbSub.grace_period_end,
-        admin_override: dbSub.admin_override,
+        admin_override: adminGranted,
+        admin_access: adminGranted ? adminAccessOf(dbSub) : null,
+        paid_plan: paidPlanKey,
         pending_plan: dbSub.pending_plan || null,
         trial_code: dbSub.trial_code || null,
         free_bills_left: freeMonths.freeBillsLeft,
