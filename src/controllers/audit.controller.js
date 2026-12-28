@@ -6,6 +6,7 @@ import fs from "fs";
 import path from "path";
 import { parse } from "csv-parse/sync";
 import { format } from "@fast-csv/format";
+import { FREE_TIER } from "../config/freeTier.js";
 
 export const createAudit = async (req, res) => {
   try {
@@ -304,6 +305,87 @@ const inventoryStatusFilter = (aud = "a") => `
         AND NOT (COALESCE(${aud}.exclude_unbilled, false)
                  AND UPPER(TRIM(COALESCE(i.status, ''))) = 'U')`;
 
+// ── Free preview of a report ─────────────────────────────────
+// An account without a paid plan gets the first FREE_TIER.reportRows rows
+// of the report (highest billed quantity first, the order of the report
+// query) exactly as a paying account does. Of every other row it gets only
+// the drug name and NDC, with no figures, so the page can show them as
+// locked. `totals` are over the WHOLE report.
+// The reply is an object; a paying account still gets the plain list.
+function previewReport(rows) {
+  const limit = FREE_TIER.reportRows;
+  const visible = rows.slice(0, limit);
+  const locked = rows.slice(limit);
+  const num = (x) => Number(x ?? 0) || 0;
+
+  const totals = {
+    drugs: rows.length,
+    drugs_short: 0, // drugs billed more than was purchased
+    units_short: 0, // how many units those drugs are short, in total
+    total_ordered: 0,
+    total_billed: 0,
+    total_amount: 0,
+    // Caremark claims and the aberrant part of them (the report's header)
+    caremark_claims: 0,
+    caremark_amount: 0,
+    aberrant_claims: 0,
+    aberrant_amount: 0,
+  };
+  for (const r of rows) {
+    const shortage = num(r.total_shortage);
+    if (shortage < 0) {
+      totals.drugs_short += 1;
+      totals.units_short += -shortage;
+    }
+    totals.total_ordered += num(r.total_ordered);
+    totals.total_billed += num(r.total_billed);
+    totals.total_amount += num(r.total_amount);
+    totals.caremark_claims += num(r.caremark_claims_count);
+    totals.caremark_amount += num(r.caremark_amount_total);
+    totals.aberrant_claims += num(r.aberrant_caremark_claims);
+    totals.aberrant_amount += num(r.aberrant_caremark_amount);
+  }
+
+  return {
+    inventory: visible,
+    preview: {
+      visible_rows: visible.length,
+      total_rows: rows.length,
+      locked_rows: locked.length,
+      locked: locked.map((r) => ({ ndc: r.ndc, drug_name: r.drug_name })),
+      totals,
+    },
+  };
+}
+
+// The NDCs of the rows a free account sees in full: the first
+// FREE_TIER.reportRows of getFullReport. The WHERE, GROUP BY and ORDER BY
+// here must stay the same as in that query. Used to refuse the claim and
+// purchase details of a locked row (routes/audit.routes.js).
+export async function previewVisibleNdcs(auditId) {
+  const result = await pool.query(
+    `WITH a AS (
+       SELECT inventory_start_date, inventory_end_date,
+              exclude_transferred, exclude_unbilled
+       FROM audits WHERE id = $1
+     )
+     SELECT i.ndc
+     FROM inventory_rows i
+     CROSS JOIN a
+     WHERE i.audit_id = $1
+       AND ${inventoryStatusFilter("a")}
+     GROUP BY i.ndc
+     ORDER BY SUM(CASE WHEN i.date_filled IS NULL
+                         OR (a.inventory_start_date IS NULL AND a.inventory_end_date IS NULL)
+                         OR i.date_filled BETWEEN a.inventory_start_date AND a.inventory_end_date
+                       THEN i.quantity ELSE 0 END) DESC,
+              i.ndc
+     LIMIT $2`,
+    [auditId, FREE_TIER.reportRows],
+  );
+  return result.rows.map((r) => r.ndc);
+}
+
 export const getFullReport = async (req, res) => {
   try {
     const { id } = req.params;
@@ -546,12 +628,18 @@ export const getFullReport = async (req, res) => {
  
       -- ✅ SCENE 2 — NO HAVING clause, every drug stays in the result
  
-      ORDER BY total_billed DESC
+      -- The NDC settles equal quantities, so the order is the same on
+      -- every request (the free preview depends on it, see
+      -- previewVisibleNdcs).
+      ORDER BY total_billed DESC, i.ndc
       `,
       [id],
     );
 
     console.log("REPORT ROWS:", result.rows.length);
+    // A free account gets the first rows in full and the rest locked.
+    if (req.access === "preview")
+      return res.json(previewReport(result.rows));
     return res.json(result.rows);
   } catch (error) {
     console.error("Report aggregation error:", error);

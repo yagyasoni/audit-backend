@@ -3,6 +3,7 @@
 import express from "express";
 import Stripe from "stripe";
 import { pool } from "./db.js";
+import { AUTO_TRIAL_CODE } from "./freeTier.js";
 import { sendMetaEvent } from "../services/metaCapi.service.js";
 import {
   applyPendingGrants,
@@ -470,6 +471,14 @@ async function finalizeTrialRedemption(subscription) {
         RETURNING id`,
       [trialCode, subscription.id],
     );
+
+    // The automatic trial (no code typed, see FREE_TIER.trialDays) is not a
+    // row in trial_codes: the marker saved above is all it needs.
+    if (trialCode === AUTO_TRIAL_CODE) {
+      if (updated.rows.length)
+        console.log(`🎟️  Automatic free trial started (sub ${subscription.id})`);
+      return;
+    }
 
     // Only the FIRST delivery actually changes the row → attempt atomic increment.
     // L25: use a conditional UPDATE so two concurrent completions can never

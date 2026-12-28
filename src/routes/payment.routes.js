@@ -24,6 +24,11 @@ import {
   referralUsage,
   validateReferralCode,
 } from "../services/referral.service.js";
+import { AUTO_TRIAL_CODE, FREE_TIER } from "../config/freeTier.js";
+import {
+  autoTrialAvailable,
+  freeTierStatus,
+} from "../services/freeTier.service.js";
 
 const router = express.Router();
 
@@ -223,9 +228,16 @@ router.post("/validate-trial-code", requireAuth, async (req, res) => {
 
 // =========================================
 // CREATE CHECKOUT SESSION  (new subscriber)
-// Trial is GATED: granted only when a valid trialCode is supplied.
-// A valid referral code makes the first month free instead.
-// No code → billed from day one.
+// Free trial:
+//   - no code typed  → the FREE_TIER.trialDays trial is applied by itself,
+//                      once per pharmacy: only when it has never had a
+//                      trial or a subscription (autoTrialAvailable).
+//                      Otherwise billed from day one.
+//   - a trial code   → that code's trial, as before.
+//   - a referral code → the first month is free instead of a trial, as
+//                      before (the two are never combined).
+// The card is still taken at checkout; the first charge comes when the
+// trial ends.
 // =========================================
 
 router.post("/create-checkout-session", requireAuth, async (req, res) => {
@@ -289,6 +301,17 @@ router.post("/create-checkout-session", requireAuth, async (req, res) => {
       if (entered.type === "referral") referral = entered;
       else trial = entered;
     }
+
+    // No code typed: the free trial is applied automatically, once per
+    // pharmacy. AUTO_TRIAL_CODE is saved by the webhook as the "trial
+    // used" marker, exactly like a typed code.
+    if (!trial && !referral && (await autoTrialAvailable(userId, stripe)))
+      trial = {
+        ok: true,
+        type: "trial",
+        code: AUTO_TRIAL_CODE,
+        trialDays: FREE_TIER.trialDays,
+      };
 
     // ─── Existing customer check ───────────────────────────────────────────
 
@@ -974,7 +997,22 @@ router.get("/subscription/:userId", requireAnyAuth, async (req, res) => {
       `SELECT * FROM subscriptions WHERE user_id = $1`,
       [userId],
     );
-    return res.json({ subscription: result.rows[0] || null });
+    // Free tier: the limits, what this pharmacy has used of them, and
+    // whether checkout would start with the automatic free trial. The
+    // pages read this to show "2 of 2 free lookups left" and the like.
+    // It must never stop the subscription itself from being sent.
+    let free_tier = null;
+    try {
+      const [status, trialAvailable] = await Promise.all([
+        freeTierStatus(userId),
+        autoTrialAvailable(userId),
+      ]);
+      free_tier = { ...status, trial_available: trialAvailable };
+    } catch (err) {
+      console.error("Free tier status error:", err);
+    }
+
+    return res.json({ subscription: result.rows[0] || null, free_tier });
   } catch (error) {
     console.error(error);
     return res.status(500).json({ error: "Failed to fetch subscription" });

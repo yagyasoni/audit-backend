@@ -206,3 +206,66 @@ export function requireFeature(accessKey) {
       return planCheck(req, res, next);
     });
 }
+
+// ── FREE TIER: FULL OR PREVIEW ───────────────────────────────
+// For features a free account may use in part (reports, leads, drug lookup)
+// or in full (BIN search, temperature logs). Nobody is refused for having
+// no plan here: the route is told which kind of account is asking and
+// decides what to send.
+//   req.access = "full"     the plan has the access flag (or full_access),
+//                           or the caller is an admin
+//   req.access = "preview"  an active account without that flag
+// A deleted or inactive account is refused exactly as in requirePlan.
+// Limits: src/config/freeTier.js.
+
+// Use AFTER requireAuth (client token only).
+//   router.use(requireAuth, accessLevel("inventory_reports_access"))
+export function accessLevel(accessKey) {
+  if (!PLAN_FLAGS.includes(accessKey))
+    throw new Error(`accessLevel: unknown access key "${accessKey}"`);
+
+  return async (req, res, next) => {
+    try {
+      const [account, result] = await Promise.all([
+        pool.query(`SELECT status FROM users WHERE id = $1`, [
+          req.user.userId,
+        ]),
+        pool.query(
+          `SELECT ${accessKey} AS allowed, full_access
+           FROM subscriptions WHERE user_id = $1`,
+          [req.user.userId],
+        ),
+      ]);
+
+      if (account.rows.length === 0) return sendAccountDeleted(res);
+
+      if (account.rows[0]?.status !== "active")
+        return res.status(403).json({
+          code: "ACCOUNT_INACTIVE",
+          message: "Your account is inactive. Please contact support.",
+        });
+
+      const sub = result.rows[0];
+      req.access = sub?.allowed || sub?.full_access ? "full" : "preview";
+      next();
+    } catch (err) {
+      console.error("Access check error:", err);
+      return res.status(500).json({ message: "Failed to check subscription" });
+    }
+  };
+}
+
+// Accepts either token, like requireFeature. Admins get "full".
+//   router.get("/x", requireAccess("leads_access"), handler)
+export function requireAccess(accessKey) {
+  const level = accessLevel(accessKey); // validates accessKey up front
+
+  return (req, res, next) =>
+    requireAnyAuth(req, res, () => {
+      if (req.role === "admin") {
+        req.access = "full";
+        return next();
+      }
+      return level(req, res, next);
+    });
+}

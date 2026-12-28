@@ -6,8 +6,9 @@ import {
   requireAuth,
   requireAdmin,
   requireAnyAuth,
-  requireFeature,
+  requireAccess,
 } from "../middleware/auth.js";
+import { perUser } from "../middleware/rateLimit.js";
 
 // ─────────────────────────────────────────────────────────────
 // Who may call what (every route here needs a login):
@@ -327,9 +328,14 @@ router.get("/supplier-mapping-by-name/:supplierName", requireAnyAuth, async (req
 // ─────────────────────────────────────────────────────────────
 // GET /api/bin-search — search master_sheet by BIN/PCN/Group
 // ─────────────────────────────────────────────────────────────
-// Plan gate: Bin Search is a paid feature (the sidebar lists it under
-// inventory_reports_access, which every tier includes).
-router.get("/bin-search", requireFeature("inventory_reports_access"), async (req, res) => {
+// Free tier: Bin Search is free for every active account, with or without
+// a plan. requireAccess still refuses a deleted or inactive account.
+// 60 searches a minute for one login.
+router.get(
+  "/bin-search",
+  requireAccess("inventory_reports_access"),
+  perUser({ minutes: 1, limit: 60 }),
+  async (req, res) => {
   try {
     const { bin, pcn, group } = req.query;
 
@@ -378,7 +384,8 @@ router.get("/bin-search", requireFeature("inventory_reports_access"), async (req
     console.error("BIN search error:", error);
     res.status(500).json({ message: "Server error" });
   }
-});
+  },
+);
 
 router.put("/suppliers/:id/email", requireAdmin, async (req, res) => {
   try {

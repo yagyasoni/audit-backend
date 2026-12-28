@@ -5,11 +5,83 @@ import { Resend } from "resend";
 import {
   requireAdmin,
   requireAuth,
-  requireAnyAuth,
+  requireAccess,
+  accessLevel,
 } from "../middleware/auth.js";
 import { largeJson } from "../middleware/body.js";
+import {
+  FREE_TIER,
+  UPGRADE_REASON,
+  sendUpgradeRequired,
+} from "../config/freeTier.js";
 
 const router = express.Router();
+
+// ============================================================
+// FREE TIER: LEADS
+// ------------------------------------------------------------
+// Published posts are the "Leads" of the website. An account whose plan
+// has leads_access (or an admin) reads every lead. Any other active
+// account gets the newest FREE_TIER.leads in full; of the rest it gets
+// only the category, location and date, marked `locked`, and it cannot
+// open, react to, answer or chat on them.
+//   leads        either login; sets req.access ("full" | "preview")
+//   leadsClient  pharmacy login only
+//   freeLeadOnly refuses a "preview" account on a lead outside its free ones
+// ============================================================
+const leads = requireAccess("leads_access");
+const leadsClient = [requireAuth, accessLevel("leads_access")];
+
+// The ids of the leads a free account reads in full: the newest ones, in
+// the order of GET /client/posts.
+async function freeLeadIds() {
+  const { rows } = await pool.query(
+    `SELECT id FROM publishing_posts
+      WHERE status = 'Published'
+      ORDER BY created_at DESC, id
+      LIMIT $1`,
+    [FREE_TIER.leads],
+  );
+  return rows.map((r) => String(r.id));
+}
+
+// What a free account gets of a lead it has not unlocked: nothing of the
+// lead itself (no title, no text).
+function lockedLead(post) {
+  return {
+    id: post.id,
+    category: post.category,
+    location: post.location,
+    status: post.status,
+    created_at: post.created_at,
+    title: "",
+    content: "",
+    chat_enabled: false,
+    reactions: 0,
+    responses: 0,
+    locked: true,
+  };
+}
+
+const freeLeadOnly = (postIdOf) => async (req, res, next) => {
+  if (req.access !== "preview") return next();
+  try {
+    const postId = String(postIdOf(req) ?? "");
+    if (postId && (await freeLeadIds()).includes(postId)) return next();
+    return sendUpgradeRequired(
+      res,
+      UPGRADE_REASON.LEAD_LOCKED,
+      "This lead is locked on your plan. Upgrade your plan to view all leads.",
+    );
+  } catch (err) {
+    console.error("Lead access check error:", err);
+    return res
+      .status(500)
+      .json({ success: false, message: "Failed to check lead access" });
+  }
+};
+const byParam = (name) => (req) => req.params[name];
+const byBodyPostId = (req) => req.body?.post_id;
 const resend = new Resend(process.env.RESEND_API_KEY);
 
 // ============================================================
@@ -405,7 +477,7 @@ router.get("/posts", requireAdmin, async (req, res) => {
 // GET /api/publishing/posts/:id
 // ============================================================
 
-router.get("/posts/:id", requireAnyAuth, async (req, res) => {
+router.get("/posts/:id", leads, freeLeadOnly(byParam("id")), async (req, res) => {
   try {
     const { id } = req.params;
 
@@ -581,7 +653,7 @@ router.delete("/posts/:id", requireAdmin, async (req, res) => {
 // GET /api/publishing/client/posts
 // ============================================================
 
-router.get("/client/posts", requireAnyAuth, async (req, res) => {
+router.get("/client/posts", leads, async (req, res) => {
   try {
     const result = await pool.query(
       `
@@ -603,9 +675,18 @@ router.get("/client/posts", requireAnyAuth, async (req, res) => {
 
       GROUP BY p.id
 
-      ORDER BY p.created_at DESC
+      ORDER BY p.created_at DESC, p.id
       `,
     );
+
+    // Free tier: the newest leads in full, the rest locked (same order as
+    // freeLeadIds).
+    if (req.access === "preview")
+      return res.json(
+        result.rows.map((post, i) =>
+          i < FREE_TIER.leads ? post : lockedLead(post),
+        ),
+      );
 
     res.json(result.rows);
   } catch (err) {
@@ -623,7 +704,7 @@ router.get("/client/posts", requireAnyAuth, async (req, res) => {
 // POST /api/publishing/reactions
 // ============================================================
 
-router.post("/reactions", requireAuth, async (req, res) => {
+router.post("/reactions", leadsClient, freeLeadOnly(byBodyPostId), async (req, res) => {
   try {
     const { post_id, reaction_type } = req.body;
     const user_id = req.user.userId; // from token, not the request body
@@ -694,7 +775,7 @@ router.post("/reactions", requireAuth, async (req, res) => {
 // POST /api/publishing/responses
 // ============================================================
 
-router.post("/responses", requireAuth, async (req, res) => {
+router.post("/responses", leadsClient, freeLeadOnly(byBodyPostId), async (req, res) => {
   try {
     const { post_id, comment } = req.body;
     const user_id = req.user.userId; // from token, not the request body
@@ -739,7 +820,7 @@ router.post("/responses", requireAuth, async (req, res) => {
 // GET /api/publishing/engagement/:postId
 // ============================================================
 
-router.get("/engagement/:postId", requireAnyAuth, async (req, res) => {
+router.get("/engagement/:postId", leads, freeLeadOnly(byParam("postId")), async (req, res) => {
   try {
     const { postId } = req.params;
 
@@ -797,7 +878,7 @@ router.get("/engagement/:postId", requireAnyAuth, async (req, res) => {
   }
 });
 
-router.post("/chat/client", requireAuth, async (req, res) => {
+router.post("/chat/client", leadsClient, freeLeadOnly(byBodyPostId), async (req, res) => {
   try {
     const { post_id, message } = req.body;
     const user_id = req.user.userId; // from token, not the request body
@@ -930,7 +1011,7 @@ router.post("/chat/admin", requireAdmin, async (req, res) => {
   }
 });
 
-router.get("/chat/:postId", requireAnyAuth, async (req, res) => {
+router.get("/chat/:postId", leads, freeLeadOnly(byParam("postId")), async (req, res) => {
   try {
     const { postId } = req.params;
 
